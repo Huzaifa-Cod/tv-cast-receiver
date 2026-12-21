@@ -267,7 +267,17 @@ let current = null; // { id, reader, mediaSource, sourceBuffer, queue }
 let context = null;
 let reportedPlaying = false;
 
-// Tells connected senders what the player is doing: CONNECTING, PLAYING or RECONNECTING.
+// Dropped stream: retried quietly at first, because stopping on the iPhone looks the same as a
+// network drop. When the iPhone's server is gone, the TV returns to the ready screen.
+const QUIET_MS = 3000;          // no text on screen while a short drop recovers
+const GIVE_UP_MS = 10000;       // a stream that played and can't be reopened
+const NEVER_PLAYED_MS = 30000;  // a stream that never started
+let playedOnce = false;         // this START has shown video
+let lostAt = 0;                 // when the stream dropped (or was first requested); 0 = playing
+let refusals = 0;               // quick connection failures in a row
+
+// Tells connected senders what the player is doing: CONNECTING, PLAYING, RECONNECTING,
+// ENDED (played, then the stream went away) or FAILED (never started).
 function report(state) {
   if (!context) return;
   try { context.sendCustomMessage(NAMESPACE, undefined, { type: 'STATE', state }); } catch (e) {}
@@ -306,16 +316,27 @@ function stop() {
   video.load();
 }
 
-async function start(url) {
-  stop();
-  const id = session;
-  reportedPlaying = false;
+function start(url) {
+  playedOnce = false;
+  lostAt = performance.now();
+  refusals = 0;
   show('Connecting to iPhone…');
   report('CONNECTING');
+  openStream(url);
+}
+
+async function openStream(url) {
+  stop();
+  const id = session;
+  const openedAt = performance.now();
+  reportedPlaying = false;
+  let connected = false;
 
   try {
     const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) throw new Error('HTTP ' + response.status);
+    connected = true;
+    refusals = 0;
     const reader = response.body.getReader();
 
     // Read until the init segment has told us the codec.
@@ -370,17 +391,38 @@ async function start(url) {
     }
     if (id === session) retry(url, 'Stream ended');
   } catch (e) {
-    if (id === session) retry(url, e.message || String(e));
+    if (id !== session) return;
+    // Refused at once: the iPhone is there but no longer streaming
+    if (!connected && performance.now() - openedAt < 700) refusals++;
+    retry(url, e.message || String(e));
   }
 }
 
 function retry(url, reason) {
   const id = session;
-  show('Reconnecting… (' + reason + ')');
+  console.log('[mirror] stream lost:', reason);
+  if (!lostAt) lostAt = performance.now();
+  if (playedOnce && refusals >= 2) { giveUp(); return; }
   reportedPlaying = false;
   report('RECONNECTING');
-  setTimeout(() => { if (id === session) start(url); }, 1000);
+  setTimeout(() => { if (id === session) openStream(url); }, 1000);
 }
+
+// The stream isn't coming back: leave the mirror and tell the app.
+function giveUp() {
+  const played = playedOnce;
+  lostAt = 0;
+  stop();
+  setMode('idle');
+  report(played ? 'ENDED' : 'FAILED');
+}
+
+setInterval(() => {
+  if (mode !== 'mirror' || !lostAt) return;
+  const lostFor = performance.now() - lostAt;
+  if (lostFor > (playedOnce ? GIVE_UP_MS : NEVER_PLAYED_MS)) giveUp();
+  else if (playedOnce && lostFor > QUIET_MS) show('Reconnecting to iPhone…');
+}, 500);
 
 // Drops video that has already been played so the buffer stays small on the TV.
 function trim(force) {
@@ -410,6 +452,8 @@ setInterval(() => {
   if (video.paused) video.play().catch(() => {});
   if (video.currentTime > 0 && !video.paused && !reportedPlaying) {
     reportedPlaying = true;
+    playedOnce = true;
+    lostAt = 0;
     show('');
     report('PLAYING');
   }
