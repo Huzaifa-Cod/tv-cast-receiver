@@ -270,12 +270,17 @@ let reportedPlaying = false;
 
 // Dropped stream: retried quietly at first, because stopping on the iPhone looks the same as a
 // network drop. When the iPhone's server is gone, the TV returns to the ready screen.
+const STALL_MS = 2000;          // no data for this long = dropped (Wi-Fi off closes nothing)
+const FETCH_MS = 4000;          // longest wait for the iPhone to answer
 const QUIET_MS = 3000;          // no text on screen while a short drop recovers
-const GIVE_UP_MS = 10000;       // a stream that played and can't be reopened
+const GIVE_UP_MS = 5000;       // a stream that played and can't be reopened
 const NEVER_PLAYED_MS = 30000;  // a stream that never started
 let playedOnce = false;         // this START has shown video
 let lostAt = 0;                 // when the stream dropped (or was first requested); 0 = playing
 let refusals = 0;               // quick connection failures in a row
+let lastDataAt = 0;             // when the last video data arrived
+let streamUrl = null;
+let unreachableUntil = 0;       // the iPhone vanished; Cast itself notices a few seconds later
 
 // Tells connected senders what the player is doing: CONNECTING, PLAYING, RECONNECTING,
 // ENDED (played, then the stream went away) or FAILED (never started).
@@ -321,6 +326,8 @@ function start(url) {
   playedOnce = false;
   lostAt = performance.now();
   refusals = 0;
+  unreachableUntil = 0;
+  streamUrl = url;
   show('Connecting to iPhone…');
   report('CONNECTING');
   openStream(url);
@@ -332,9 +339,12 @@ async function openStream(url) {
   const openedAt = performance.now();
   reportedPlaying = false;
   let connected = false;
+  const abort = new AbortController();
+  const abortTimer = setTimeout(() => abort.abort(), FETCH_MS);
 
   try {
-    const response = await fetch(url, { cache: 'no-store' });
+    const response = await fetch(url, { cache: 'no-store', signal: abort.signal });
+    clearTimeout(abortTimer);
     if (!response.ok) throw new Error('HTTP ' + response.status);
     connected = true;
     refusals = 0;
@@ -360,6 +370,7 @@ async function openStream(url) {
     sourceBuffer.mode = 'segments';
     const queue = [head];
     current = { id, reader, mediaSource, sourceBuffer, queue };
+    lastDataAt = performance.now();
 
     let lastTrim = 0;
     const pump = () => {
@@ -387,11 +398,13 @@ async function openStream(url) {
     for (;;) {
       const { value, done } = await reader.read();
       if (done || id !== session) break;
+      lastDataAt = performance.now();
       queue.push(value);
       pump();
     }
     if (id === session) retry(url, 'Stream ended');
   } catch (e) {
+    clearTimeout(abortTimer);
     if (id !== session) return;
     // Refused at once: the iPhone is there but no longer streaming
     if (!connected && performance.now() - openedAt < 700) refusals++;
@@ -403,6 +416,7 @@ function retry(url, reason) {
   const id = session;
   console.log('[mirror] stream lost:', reason);
   if (!lostAt) lostAt = performance.now();
+  current = null;
   if (playedOnce && refusals >= 2) { giveUp(); return; }
   reportedPlaying = false;
   report('RECONNECTING');
@@ -412,14 +426,26 @@ function retry(url, reason) {
 // The stream isn't coming back: leave the mirror and tell the app.
 function giveUp() {
   const played = playedOnce;
+  // Refused = the iPhone is there and just stopped streaming; otherwise it is out of reach
+  if (played && refusals < 2) unreachableUntil = performance.now() + 15000;
   lostAt = 0;
   stop();
   setMode('idle');
+  updateConnection();
   report(played ? 'ENDED' : 'FAILED');
 }
 
 setInterval(() => {
-  if (mode !== 'mirror' || !lostAt) return;
+  if (mode !== 'mirror') return;
+  // Frames come 30 times a second, so silence means the iPhone is gone
+  if (!lostAt && current && performance.now() - lastDataAt > STALL_MS) {
+    lostAt = lastDataAt;
+    session++;
+    try { current.reader.cancel(); } catch (e) {}
+    current = null;
+    retry(streamUrl, 'No data');
+  }
+  if (!lostAt) return;
   const lostFor = performance.now() - lostAt;
   if (lostFor > (playedOnce ? GIVE_UP_MS : NEVER_PLAYED_MS)) giveUp();
   else if (playedOnce && lostFor > QUIET_MS) show('Reconnecting to iPhone…');
@@ -451,7 +477,8 @@ setInterval(() => {
   const rate = lag > speedupLag ? 1.1 : 1.0;
   if (video.playbackRate !== rate) video.playbackRate = rate;
   if (video.paused) video.play().catch(() => {});
-  if (video.currentTime > 0 && !video.paused && !reportedPlaying) {
+  // `current` is null after a drop: what is left in the buffer doesn't count as playing
+  if (current && video.currentTime > 0 && !video.paused && !reportedPlaying) {
     reportedPlaying = true;
     playedOnce = true;
     lostAt = 0;
@@ -512,7 +539,7 @@ const idleText = document.getElementById('idleText');
 let shownOnline = true;
 function updateConnection() {
   if (!context) return;
-  const online = context.getSenders().length > 0;
+  const online = context.getSenders().length > 0 && performance.now() > unreachableUntil;
   if (online === shownOnline) return;
   shownOnline = online;
   idleStatus.classList.toggle('offline', !online);
@@ -645,6 +672,12 @@ if (params.has('src')) {
   // ---- Mirror + Web Cast (custom namespace) ----
   context.addCustomMessageListener(NAMESPACE, (event) => {
     const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+    unreachableUntil = 0;                     // the iPhone is back
+    updateConnection();
+    if (data.type === 'STATUS') {
+      if (mode === 'idle') report('IDLE');
+      else if (mode === 'mirror') report(reportedPlaying ? 'PLAYING' : 'RECONNECTING');
+    }
     if (data.type === 'START' && data.url) {
       stopMedia(); setMode('mirror');
       setLag(parseFloat(data.lag)); start(data.url);
@@ -711,12 +744,14 @@ if (params.has('src')) {
     scheduleShutdownIfAlone();
   });
   context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, () => {
+    unreachableUntil = 0;
     clearTimeout(shutdownTimer); shutdownTimer = null;
     updateConnection();
   });
 
   const options = new cast.framework.CastReceiverOptions();
   options.disableIdleTimeout = true;
+  options.maxInactivity = 6;                  // seconds until a phone that went silent is dropped
   options.customNamespaces = { [NAMESPACE]: cast.framework.system.MessageType.JSON };
   context.start(options);
 }
